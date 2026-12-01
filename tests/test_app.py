@@ -29,7 +29,7 @@ class WorkflowTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def create_job(self, filename="form.png"):
+    def create_job(self, filename="form.png", poll_id=None):
         job_id = "test-job"
         stored_path = os.path.join(self.uploads, filename)
         with open(stored_path, "wb") as image_file:
@@ -38,12 +38,35 @@ class WorkflowTests(unittest.TestCase):
             connection.execute(
                 """
                 INSERT INTO jobs
-                (id, filename, storage_path, source, status, created_at, updated_at)
-                VALUES (?, ?, ?, 'upload', 'queued', 'now', 'now')
+                (id, filename, storage_path, source, poll_id, status, created_at, updated_at)
+                VALUES (?, ?, ?, 'upload', ?, 'queued', 'now', 'now')
                 """,
-                (job_id, filename, stored_path),
+                (job_id, filename, stored_path, poll_id),
             )
         return job_id
+
+    def create_park_poll(self, **overrides):
+        payload = {
+            "name": "Park Survey",
+            "description": "Visitor feedback card",
+            "template": {
+                "fields": [
+                    {"label": "Full Name", "aliases": ["Name"], "required": True},
+                    {
+                        "label": "Favorite Park",
+                        "type": "choice",
+                        "options": ["Highland", "Genesee Valley"],
+                        "required": True,
+                    },
+                    {"label": "Phone", "type": "phone"},
+                    {"label": "Visit Date", "type": "date"},
+                ]
+            },
+        }
+        payload.update(overrides)
+        response = self.client.post("/api/polls", json=payload)
+        self.assertEqual(response.status_code, 201, response.get_json())
+        return response.get_json()
 
     @staticmethod
     def parser_payload(**overrides):
@@ -64,10 +87,19 @@ class WorkflowTests(unittest.TestCase):
             ]
         }
 
+    @staticmethod
+    def raw_parser_payload(fields):
+        return {
+            "allFields": [
+                {"fieldName": label, "fieldValue": value}
+                for label, value in fields.items()
+            ]
+        }
+
     @patch("app.requests.get")
     @patch("app.requests.post")
-    def run_successful_job(self, parser_payload, post, get):
-        job_id = self.create_job()
+    def run_successful_job(self, parser_payload, post, get, poll_id=None):
+        job_id = self.create_job(poll_id=poll_id)
         submit_response = Mock()
         submit_response.json.return_value = {"_outputFilePath": "job/form.txt"}
         submit_response.raise_for_status.return_value = None
@@ -259,6 +291,210 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(first_import.get_json()["jobs"]), 1)
         self.assertEqual(len(second_import.get_json()["jobs"]), 1)
         self.assertEqual(get.call_count, 2)
+
+    def fetch_job(self, job_id):
+        response = self.client.get("/api/jobs")
+        return next(job for job in response.get_json() if job["id"] == job_id)
+
+    def test_default_poll_is_seeded(self):
+        polls = self.client.get("/api/polls").get_json()
+        self.assertEqual(len(polls), 1)
+        self.assertTrue(polls[0]["is_default"])
+        self.assertEqual(polls[0]["id"], workflow.DEFAULT_POLL_ID)
+        keys = [field["key"] for field in polls[0]["template"]["fields"]]
+        self.assertIn("email", keys)
+
+    def test_custom_poll_template_maps_aliases_and_normalizes_values(self):
+        poll = self.create_park_poll()
+        job_id = self.run_successful_job(
+            self.raw_parser_payload(
+                {
+                    "NAME": " Ada  Lovelace ",
+                    "favorite park": "highland",
+                    "Phone": "(585) 555-0100",
+                    "Visit Date": "10/12/2025",
+                    "Extra Notes": "loved it",
+                }
+            ),
+            poll_id=poll["id"],
+        )
+
+        job = self.fetch_job(job_id)
+        self.assertEqual(job["status"], "complete")
+        self.assertEqual(job["poll_name"], "Park Survey")
+        self.assertEqual(
+            job["data"],
+            {
+                "full_name": "Ada Lovelace",
+                "favorite_park": "Highland",
+                "phone": "585-555-0100",
+                "visit_date": "2025-10-12",
+            },
+        )
+        self.assertEqual(job["unmapped"], {"Extra Notes": "loved it"})
+        self.assertEqual(job["invalid_fields"], [])
+        self.assertEqual(
+            [field["key"] for field in job["template"]["fields"]],
+            ["full_name", "favorite_park", "phone", "visit_date"],
+        )
+
+    def test_values_that_do_not_match_field_type_are_sent_to_review(self):
+        poll = self.create_park_poll()
+        job_id = self.run_successful_job(
+            self.raw_parser_payload(
+                {"Full Name": "Ada", "Favorite Park": "Seneca", "Visit Date": "someday"}
+            ),
+            poll_id=poll["id"],
+        )
+
+        job = self.fetch_job(job_id)
+        self.assertEqual(job["status"], "needs_review")
+        self.assertEqual(job["invalid_fields"], ["favorite_park", "visit_date"])
+        self.assertEqual(job["data"]["favorite_park"], "Seneca")
+        review = self.client.get("/api/reviews").get_json()[0]
+        self.assertIn("Invalid values: favorite_park, visit_date", review["reason"])
+
+    def test_fixing_invalid_values_clears_them(self):
+        job_id = self.run_successful_job(self.parser_payload(**{"Email": "ada at example"}))
+        self.assertEqual(self.fetch_job(job_id)["invalid_fields"], ["email"])
+
+        response = self.client.put(
+            f"/api/results/{job_id}", json={"data": {"email": " ADA@Example.com "}}
+        )
+
+        body = response.get_json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["invalid_fields"], [])
+        self.assertEqual(body["data"]["email"], "ada@example.com")
+        self.client.post(f"/api/reviews/{job_id}/complete")
+        self.assertEqual(self.fetch_job(job_id)["status"], "complete")
+
+    def test_poll_template_validation_rejects_unusable_definitions(self):
+        cases = [
+            ({"fields": []}, "at least one field"),
+            ({"fields": [{"label": "Park", "type": "choice"}]}, "needs at least one option"),
+            ({"fields": [{"label": "Name"}, {"label": "Phone", "aliases": ["name"]}]}, "more than one field"),
+            ({"fields": [{"label": "Name", "type": "colour"}]}, "unknown type"),
+        ]
+        for template, message in cases:
+            with self.subTest(message=message):
+                response = self.client.post(
+                    "/api/polls", json={"name": "Broken", "template": template}
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(message, response.get_json()["error"])
+
+    def test_poll_names_must_be_unique(self):
+        self.create_park_poll()
+        response = self.client.post(
+            "/api/polls",
+            json={"name": "park survey", "template": {"fields": [{"label": "Name"}]}},
+        )
+        self.assertEqual(response.status_code, 409)
+
+    def test_upload_uses_selected_poll_and_rejects_unknown_poll(self):
+        poll = self.create_park_poll()
+        accepted = self.client.post(
+            "/api/uploads",
+            data={"files": (BytesIO(b"image"), "card.png"), "poll_id": poll["id"]},
+            content_type="multipart/form-data",
+        )
+        rejected = self.client.post(
+            "/api/uploads",
+            data={"files": (BytesIO(b"image"), "card.png"), "poll_id": "missing"},
+            content_type="multipart/form-data",
+        )
+        default = self.client.post(
+            "/api/uploads",
+            data={"files": (BytesIO(b"image"), "form.png")},
+            content_type="multipart/form-data",
+        )
+
+        self.assertEqual(accepted.status_code, 202)
+        self.assertEqual(accepted.get_json()["jobs"][0]["poll_id"], poll["id"])
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(default.get_json()["jobs"][0]["poll_id"], workflow.DEFAULT_POLL_ID)
+
+    def test_saved_results_keep_the_template_they_were_processed_with(self):
+        poll = self.create_park_poll()
+        job_id = self.run_successful_job(
+            self.raw_parser_payload({"Full Name": "Ada", "Favorite Park": "Highland"}),
+            poll_id=poll["id"],
+        )
+        update = self.client.put(
+            f"/api/polls/{poll['id']}",
+            json={"name": "Park Survey", "template": {"fields": [{"label": "Zip Code"}]}},
+        )
+        self.assertEqual(update.status_code, 200)
+
+        old_key = self.client.put(
+            f"/api/results/{job_id}", json={"data": {"favorite_park": "Genesee Valley"}}
+        )
+        new_key = self.client.put(f"/api/results/{job_id}", json={"data": {"zip_code": "14623"}})
+
+        self.assertEqual(old_key.status_code, 200)
+        self.assertEqual(old_key.get_json()["data"]["favorite_park"], "Genesee Valley")
+        self.assertEqual(new_key.status_code, 400)
+
+    def test_field_values_are_normalized_by_type(self):
+        cases = [
+            ({"type": "date"}, "March 4, 2025", ("2025-03-04", True)),
+            ({"type": "date"}, "7/24/1983 12:00:00 AM", ("1983-07-24", True)),
+            ({"type": "date"}, "2025-13-40", ("2025-13-40", False)),
+            ({"type": "phone"}, "1 (585) 555 0100", ("+1 585-555-0100", True)),
+            ({"type": "phone"}, "12", ("12", False)),
+            ({"type": "email"}, "Ada @Example.COM", ("ada@example.com", True)),
+            ({"type": "choice", "options": ["Genesee Valley"]}, "genesee-valley", ("Genesee Valley", True)),
+            ({"type": "text"}, "  two   words ", ("two words", True)),
+            ({"type": "email"}, "", ("", True)),
+        ]
+        for field, raw, expected in cases:
+            with self.subTest(field=field, raw=raw):
+                self.assertEqual(workflow.poll_templates.normalize_value(field, raw), expected)
+
+
+class MigrationTests(unittest.TestCase):
+    def test_database_from_before_poll_templates_is_upgraded(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database = os.path.join(temp_dir, "old.sqlite3")
+            with workflow.database_connection(database) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE jobs (
+                        id TEXT PRIMARY KEY, filename TEXT NOT NULL, storage_path TEXT NOT NULL,
+                        source TEXT NOT NULL, source_ref TEXT UNIQUE, status TEXT NOT NULL,
+                        data_json TEXT NOT NULL DEFAULT '{}',
+                        missing_fields_json TEXT NOT NULL DEFAULT '[]', error TEXT,
+                        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE poll_results (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL UNIQUE,
+                        data_json TEXT NOT NULL, missing_fields_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    INSERT INTO jobs (id, filename, storage_path, source, status, data_json, created_at, updated_at)
+                    VALUES ('old', 'form.png', 'form.png', 'upload', 'complete', '{"email": "a@b.co"}', 'now', 'now');
+                    INSERT INTO poll_results (job_id, data_json, missing_fields_json, created_at)
+                    VALUES ('old', '{"email": "a@b.co"}', '[]', 'now');
+                    """
+                )
+
+            web_app = workflow.create_app(
+                {
+                    "TESTING": True,
+                    "DATABASE": database,
+                    "UPLOAD_FOLDER": os.path.join(temp_dir, "uploads"),
+                    "BACKGROUND_PROCESSING": False,
+                }
+            )
+            client = web_app.test_client()
+            job = client.get("/api/jobs").get_json()[0]
+            edit = client.put("/api/results/old", json={"data": {"city": "Rochester"}})
+
+            self.assertEqual(job["poll_id"], workflow.DEFAULT_POLL_ID)
+            self.assertEqual(job["template"]["fields"][0]["key"], "first_name")
+            self.assertEqual(edit.status_code, 200)
+            web_app.extensions["job_executor"].shutdown()
 
 
 if __name__ == "__main__":

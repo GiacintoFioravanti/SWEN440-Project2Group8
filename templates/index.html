@@ -17,11 +17,12 @@
         <div class="workspace-label">WORKSPACE</div>
         <div class="workspace">
           <span class="workspace-icon">P</span>
-          <span><strong>Community Poll</strong><small>Active poll</small></span>
+          <span><strong id="workspace-name">Community Poll</strong><small id="workspace-meta">Active poll</small></span>
           <span class="chevron">⌄</span>
         </div>
         <nav class="navigation" aria-label="Main navigation">
           <a class="nav-link active" href="#overview"><span>▦</span> Overview</a>
+          <a class="nav-link" href="#polls"><span>☰</span> Polls <span class="nav-count" id="polls-count">0</span></a>
           <a class="nav-link" href="#results"><span>▤</span> Poll results <span class="nav-count" id="results-count">0</span></a>
           <a class="nav-link" href="#review"><span>◷</span> Review queue <span class="nav-count review-count" id="review-count">0</span></a>
         </nav>
@@ -33,13 +34,13 @@
 
       <main class="main-content" id="overview">
         <header class="topbar">
-          <div class="breadcrumbs">Polls <span>/</span> Community Poll</div>
+          <div class="breadcrumbs">Polls <span>/</span> <span class="breadcrumb-current" id="breadcrumb-poll">Community Poll</span></div>
           <div class="topbar-right"><span class="today-label">FORM PROCESSING</span><span class="top-avatar">DP</span></div>
         </header>
 
         <section class="page-heading">
           <div>
-            <p class="eyebrow">POLL OPERATIONS <span class="eyebrow-dot"></span> COMMUNITY POLL</p>
+            <p class="eyebrow">POLL OPERATIONS <span class="eyebrow-dot"></span> <span id="eyebrow-poll">COMMUNITY POLL</span></p>
             <h1>Form processing</h1>
             <p class="page-subtitle">Turn scanned responses into clean, review-ready poll data.</p>
           </div>
@@ -71,7 +72,11 @@
               <div><p class="eyebrow">NEW SUBMISSION</p><h2>Add scanned forms</h2></div>
               <span class="panel-icon">↑</span>
             </div>
-            <p class="panel-description">Upload one or more scanned poll forms. Images are processed in the background.</p>
+            <p class="panel-description">Upload one or more scanned poll forms. Images are processed in the background and mapped to the selected poll's template.</p>
+            <label class="poll-picker" for="poll-select">
+              <span>Poll these forms belong to</span>
+              <select id="poll-select"><option value="">Loading polls…</option></select>
+            </label>
             <form id="upload-form">
               <label class="dropzone" id="dropzone" for="file-input">
                 <span class="upload-glyph">↑</span>
@@ -106,12 +111,20 @@
               <div class="pipeline-line"></div>
               <div class="pipeline-step"><span class="step-number">02</span><span class="step-icon step-ocr">⌕</span><span class="step-copy"><strong>Extract</strong><small>OCR reads the scanned form</small></span><span class="step-status">OCR</span></div>
               <div class="pipeline-line"></div>
-              <div class="pipeline-step"><span class="step-number">03</span><span class="step-icon step-parser">▤</span><span class="step-copy"><strong>Structure</strong><small>Parser maps fields to template</small></span><span class="step-status">PARSER</span></div>
+              <div class="pipeline-step"><span class="step-number">03</span><span class="step-icon step-parser">▤</span><span class="step-copy"><strong>Structure</strong><small>Parser output mapped to the poll's template</small></span><span class="step-status">TEMPLATE</span></div>
               <div class="pipeline-line"></div>
               <div class="pipeline-step"><span class="step-number">04</span><span class="step-icon step-save">✓</span><span class="step-copy"><strong>Save &amp; review</strong><small>Results stored; exceptions queued</small></span><span class="step-status">SQLITE</span></div>
             </div>
-            <div class="pipeline-footnote"><span>i</span> Missing required fields are saved with their gaps noted and sent to the review queue. Service interruptions are marked for retry.</div>
+            <div class="pipeline-footnote"><span>i</span> Missing required fields and values that don't match their field type are saved with the problems noted and sent to the review queue. Service interruptions are marked for retry.</div>
           </article>
+        </section>
+
+        <section class="panel table-panel" id="polls">
+          <div class="table-heading">
+            <div><p class="eyebrow">POLL CREATION</p><h2>Polls &amp; normalizer templates</h2></div>
+            <button class="button button-primary button-small" id="create-poll" type="button">+ Create poll</button>
+          </div>
+          <div id="poll-list" class="poll-list"><div class="empty-state">Loading polls…</div></div>
         </section>
 
         <section class="panel table-panel" id="results">
@@ -144,9 +157,32 @@
           <button class="text-button" id="close-result-editor" type="button" aria-label="Close editor">Close</button>
         </div>
         <div class="result-fields" id="result-fields"></div>
+        <div class="unmapped-fields hidden" id="unmapped-fields"></div>
         <div class="dialog-actions">
           <button class="button button-quiet" id="cancel-result-edit" type="button">Cancel</button>
           <button class="button button-primary" id="save-result-edit" type="submit">Save changes</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog class="result-dialog poll-dialog" id="poll-editor" aria-labelledby="poll-editor-title">
+      <form id="poll-edit-form">
+        <div class="dialog-heading">
+          <div><p class="eyebrow">POLL CREATION FORM</p><h2 id="poll-editor-title">Create poll</h2><p class="dialog-filename">Define the fields scanned forms for this poll are mapped to.</p></div>
+          <button class="text-button" id="close-poll-editor" type="button" aria-label="Close poll editor">Close</button>
+        </div>
+        <div class="poll-meta">
+          <label class="result-field" for="poll-name"><span>Poll name</span><input id="poll-name" type="text" maxlength="80" required></label>
+          <label class="result-field" for="poll-description"><span>Description</span><input id="poll-description" type="text" maxlength="500"></label>
+        </div>
+        <div class="template-heading"><strong>Normalizer template</strong><span>Aliases and options are comma-separated.</span></div>
+        <div class="template-rows">
+          <div class="template-row template-row-head"><span>Label on form</span><span>Aliases</span><span>Type</span><span>Options</span><span>Required</span><span></span></div>
+          <div id="template-rows"></div>
+        </div>
+        <button class="text-button add-field" id="add-template-field" type="button">+ Add field</button>
+        <div class="dialog-actions">
+          <button class="button button-quiet" id="cancel-poll-edit" type="button">Cancel</button>
+          <button class="button button-primary" id="save-poll-edit" type="submit">Save poll</button>
         </div>
       </form>
     </dialog>
