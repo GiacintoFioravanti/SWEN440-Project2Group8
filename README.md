@@ -1,7 +1,7 @@
 # SWEN440 Project 2 — Pollerizerizer
 
 A small Flask application named Pollerizerizer that accepts scanned poll
-forms, processes them with the course Forms Services, maps extracted data to
+forms, processes them, maps extracted data to
 a poll template, and stores results and review items in SQLite.
 
 ## Run locally
@@ -46,15 +46,6 @@ form's own template, marks required and invalid fields, and lists unmapped
 parser output. Saving re-normalizes the edited values and recomputes the
 missing and invalid fields. Forms awaiting review stay in the review queue
 until marked reviewed.
-
-The default poll, **Community Poll**, is the registration form demonstrated in
-`Project2_Introduction_student.ipynb`. Its required fields are First Name,
-Last Name, Application Type, Address, City, Email, and Phone; Date and
-Description are optional. Existing databases are migrated to it on start-up.
-
-The Document Management Service is used through the notebook's `listfiles` and
-`downloadfile` APIs. The notebook defines no upload endpoint, so browser
-uploads are kept in the app's local document store.
 
 ## Poll normalizer templates
 
