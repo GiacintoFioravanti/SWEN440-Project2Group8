@@ -140,6 +140,250 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(json.loads(result["data_json"])["first_name"], "Ada")
         self.assertIn("email", review["reason"])
 
+    @patch("app.requests.get")
+    @patch("app.requests.post")
+    def test_multiple_uploaded_forms_are_routed_by_completeness_and_report_detection_accuracy(self, post, get):
+        upload_response = self.client.post(
+            "/api/uploads",
+            data={
+                "files": [
+                    (BytesIO(b"complete image"), "complete.png"),
+                    (BytesIO(b"one missing field"), "missing-email.png"),
+                    (BytesIO(b"multiple missing fields"), "missing-email-phone.png"),
+                ]
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(upload_response.status_code, 202)
+        jobs = upload_response.get_json()["jobs"]
+        self.assertEqual(len(jobs), 3)
+
+        responses = []
+        for _ in range(3):
+            submit_response = Mock()
+            submit_response.json.return_value = {"_outputFilePath": f"form-{len(responses)}.txt"}
+            submit_response.raise_for_status.return_value = None
+            responses.append(submit_response)
+
+        parser_responses = []
+        parser_payloads = [
+            self.parser_payload(),
+            self.parser_payload(**{"Email": ""}),
+            self.parser_payload(**{"Email": "", "Phone": ""}),
+        ]
+        for payload in parser_payloads:
+            parser_response = Mock()
+            parser_response.json.return_value = payload
+            parser_response.raise_for_status.return_value = None
+            parser_responses.append(parser_response)
+
+        post.side_effect = [
+            responses[0],
+            parser_responses[0],
+            responses[1],
+            parser_responses[1],
+            responses[2],
+            parser_responses[2],
+        ]
+        result_response = Mock()
+        result_response.json.return_value = {"_fileReady": True, "_fileData": "OCR text"}
+        result_response.raise_for_status.return_value = None
+        get.return_value = result_response
+
+        for job in jobs:
+            workflow.process_job(self.web_app, job["id"])
+
+        with workflow.database_connection(self.database) as connection:
+            job_rows = connection.execute(
+                """
+                SELECT j.id, j.filename, j.status, j.missing_fields_json,
+                       j.invalid_fields_json
+                FROM jobs j
+                ORDER BY j.filename
+                """
+            ).fetchall()
+            review_rows = connection.execute(
+                "SELECT job_id, reason FROM review_queue"
+            ).fetchall()
+
+        job_results = {}
+        for row in job_rows:
+            job_results[row["filename"]] = {
+                "status": row["status"],
+                "missing_fields": json.loads(row["missing_fields_json"]),
+                "invalid_fields": json.loads(row["invalid_fields_json"]),
+            }
+
+        self.assertEqual(job_results["complete.png"]["status"], "complete")
+        self.assertEqual(job_results["complete.png"]["missing_fields"], [])
+        self.assertEqual(job_results["missing-email.png"]["status"], "needs_review")
+        self.assertEqual(job_results["missing-email.png"]["missing_fields"], ["email"])
+        self.assertEqual(job_results["missing-email-phone.png"]["status"], "needs_review")
+        self.assertEqual(
+            job_results["missing-email-phone.png"]["missing_fields"],
+            ["email", "phone"],
+        )
+
+        reviewed_job_ids = {row["job_id"] for row in review_rows}
+        incomplete_job_ids = {
+            row["id"]
+            for row in job_rows
+            if json.loads(row["missing_fields_json"]) or json.loads(row["invalid_fields_json"])
+        }
+        correctly_identified = incomplete_job_ids & reviewed_job_ids
+        detection_percentage = (
+            len(correctly_identified) / len(incomplete_job_ids) * 100
+            if incomplete_job_ids
+            else 100.0
+        )
+
+        summary = {
+            "forms": job_results,
+            "incomplete_forms": len(incomplete_job_ids),
+            "correctly_identified_for_manual_review": len(correctly_identified),
+            "incorrectly_identified_as_complete": len(incomplete_job_ids - correctly_identified),
+            "incomplete_detection_percentage": detection_percentage,
+        }
+        self.assertEqual(len(review_rows), 2)
+        self.assertEqual(len(correctly_identified), 2)
+        self.assertEqual(detection_percentage, 100.0)
+        print(json.dumps(summary, indent=2))
+
+    @patch("app.requests.get")
+    @patch("app.requests.post")
+    def test_50_uploaded_forms_with_varying_completeness_are_routed_and_measured(self, post, get):
+        upload_specs = []
+        parser_payloads = []
+
+        for index in range(50):
+            if index < 17:
+                filename = f"complete-{index + 1:02d}.png"
+                upload_specs.append((BytesIO(f"complete form {index + 1}".encode()), filename))
+                parser_payloads.append(self.parser_payload())
+            elif index < 34:
+                missing_label = ("Email", "Phone", "City", "Address")[index % 4]
+                filename = f"missing-one-{index + 1:02d}.png"
+                upload_specs.append((BytesIO(f"one missing field {index + 1}".encode()), filename))
+                parser_payloads.append(self.parser_payload(**{missing_label: ""}))
+            else:
+                missing_labels = (
+                    ("Email", "Phone"),
+                    ("First Name", "Last Name"),
+                    ("Address", "City", "Phone"),
+                    ("Application Type", "Email", "Phone"),
+                )[index % 4]
+                filename = f"missing-multiple-{index + 1:02d}.png"
+                upload_specs.append((BytesIO(f"multiple missing fields {index + 1}".encode()), filename))
+                parser_payloads.append(
+                    self.parser_payload(**{label: "" for label in missing_labels})
+                )
+
+        upload_response = self.client.post(
+            "/api/uploads",
+            data={"files": upload_specs},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(upload_response.status_code, 202)
+        jobs = upload_response.get_json()["jobs"]
+        self.assertEqual(len(jobs), 50)
+
+        post_responses = []
+        for index in range(50):
+            submit_response = Mock()
+            submit_response.json.return_value = {"_outputFilePath": f"batch-form-{index}.txt"}
+            submit_response.raise_for_status.return_value = None
+
+            parser_response = Mock()
+            parser_response.json.return_value = parser_payloads[index]
+            parser_response.raise_for_status.return_value = None
+
+            post_responses.extend([submit_response, parser_response])
+        post.side_effect = post_responses
+
+        result_response = Mock()
+        result_response.json.return_value = {"_fileReady": True, "_fileData": "OCR text"}
+        result_response.raise_for_status.return_value = None
+        get.return_value = result_response
+
+        for job in jobs:
+            workflow.process_job(self.web_app, job["id"])
+
+        with workflow.database_connection(self.database) as connection:
+            job_rows = connection.execute(
+                """
+                SELECT id, filename, status, missing_fields_json, invalid_fields_json
+                FROM jobs
+                ORDER BY filename
+                """
+            ).fetchall()
+            review_rows = connection.execute(
+                "SELECT job_id, reason FROM review_queue"
+            ).fetchall()
+
+        complete_results = []
+        missing_one_results = []
+        missing_multiple_results = []
+        incomplete_job_ids = set()
+        reviewed_job_ids = {row["job_id"] for row in review_rows}
+
+        for row in job_rows:
+            missing = json.loads(row["missing_fields_json"])
+            invalid = json.loads(row["invalid_fields_json"])
+            result = {
+                "filename": row["filename"],
+                "status": row["status"],
+                "missing_fields": missing,
+                "invalid_fields": invalid,
+            }
+            if row["filename"].startswith("complete-"):
+                complete_results.append(result)
+            elif row["filename"].startswith("missing-one-"):
+                missing_one_results.append(result)
+            else:
+                missing_multiple_results.append(result)
+
+            if missing or invalid:
+                incomplete_job_ids.add(row["id"])
+
+        correctly_identified = incomplete_job_ids & reviewed_job_ids
+        detection_percentage = (
+            len(correctly_identified) / len(incomplete_job_ids) * 100
+            if incomplete_job_ids
+            else 100.0
+        )
+
+        self.assertEqual(len(complete_results), 17)
+        self.assertTrue(all(result["status"] == "complete" for result in complete_results))
+        self.assertTrue(all(result["missing_fields"] == [] for result in complete_results))
+
+        self.assertEqual(len(missing_one_results), 17)
+        self.assertTrue(all(result["status"] == "needs_review" for result in missing_one_results))
+        self.assertTrue(all(len(result["missing_fields"]) == 1 for result in missing_one_results))
+
+        self.assertEqual(len(missing_multiple_results), 16)
+        self.assertTrue(
+            all(result["status"] == "needs_review" for result in missing_multiple_results)
+        )
+        self.assertTrue(
+            all(len(result["missing_fields"]) >= 2 for result in missing_multiple_results)
+        )
+
+        summary = {
+            "total_uploads": 50,
+            "complete_forms": len(complete_results),
+            "forms_missing_one_field": len(missing_one_results),
+            "forms_missing_multiple_fields": len(missing_multiple_results),
+            "incomplete_forms": len(incomplete_job_ids),
+            "correctly_sent_to_manual_review": len(correctly_identified),
+            "missed_incomplete_forms": len(incomplete_job_ids - correctly_identified),
+            "incomplete_detection_percentage": round(detection_percentage, 2),
+        }
+
+        self.assertEqual(len(review_rows), 33)
+        self.assertEqual(len(correctly_identified), 33)
+        self.assertEqual(detection_percentage, 100.0)
+        print(json.dumps(summary, indent=2))
+
     def test_complete_forms_are_saved_to_poll_results(self):
         job_id = self.run_successful_job(self.parser_payload())
         with workflow.database_connection(self.database) as connection:
